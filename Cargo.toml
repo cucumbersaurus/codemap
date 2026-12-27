@@ -1,0 +1,42 @@
+[package]
+name = "codemap"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "clipboard"] }
+tree-sitter = "0.27"
+tree-sitter-c = "0.24"
+tree-sitter-cpp = "0.23"
+tree-sitter-rust = "0.24"
+tree-sitter-python = "0.25"
+rfd = "0.18"
+ignore = "0.4"
+rayon = "1.12"
+memmap2 = "0.9"
+rustc-hash = "2"
+png = "0.18"
+tree-sitter-typescript = "0.23"
+tree-sitter-java = "0.23"
+tree-sitter-kotlin-ng = "1.1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+strip = true
+
+[profile.dev]
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 3
+
+# 고치면서 확인할 때 쓰는 빌드. 링크 최적화를 빼서 다시 빌드가 빠르다.
+[profile.quick]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+strip = false
