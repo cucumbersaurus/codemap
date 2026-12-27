@@ -71,6 +71,33 @@ pub struct Facts {
     pub reentrant: Vec<String>,
     /// 신호나 인터럽트가 부르는 함수
     pub handlers: Vec<String>,
+    /// 너무 커서 끝까지 살피지 못했는가
+    pub partial: bool,
+}
+
+/// 파일 하나를 살피는 데 쓸 수 있는 일의 양. 하나가 대략 노드 하나를 들르는 일이다.
+/// 실제 프로젝트들에서 가장 많이 쓴 파일이 500만이었다. 함수 하나가 수만 줄이면 일이 줄 수의 제곱으로 늘어 여기서 끊는다.
+const FUEL: i64 = 15_000_000;
+/// 한 함수에서 이보다 많은 일이 일어나면 순서를 따지지 않는다. 사람이 쓴 만 줄짜리 main 이 2만쯤이었다.
+const MAX_EVENTS: usize = 40_000;
+/// 파일 하나에서 적어 두는, 잠금을 쥔 채 하는 일
+const MAX_HELD: usize = 5_000;
+
+thread_local! {
+    static LEFT: std::cell::Cell<i64> = const { std::cell::Cell::new(FUEL) };
+}
+
+pub fn burn(n: usize) {
+    LEFT.with(|l| l.set(l.get() - n as i64));
+}
+
+/// 글자를 훑는 일은 노드를 들르는 것보다 훨씬 싸다.
+pub fn burn_text(bytes: usize) {
+    burn(bytes / 32);
+}
+
+pub fn tired() -> bool {
+    LEFT.with(|l| l.get() < 0)
 }
 
 pub struct Ck<'a> {
@@ -82,20 +109,67 @@ pub struct Ck<'a> {
     pub out: Facts,
     /// 널이나 None 을 돌려주기도 하는 함수가 시작하는 줄
     nullable: Vec<u32>,
+    /// 파일에 이 낱말이 있는지 한 번 찾은 것
+    says: std::cell::RefCell<Vec<(&'static str, bool)>>,
 }
 
 impl<'a> Ck<'a> {
     pub fn t(&self, n: Node<'a>) -> &'a str {
-        &self.src[n.byte_range()]
+        let r = n.byte_range();
+        // 긴 글은 받는 쪽이 처음부터 훑는다.
+        if r.len() > 1024 {
+            burn_text(r.len());
+        }
+        &self.src[r]
+    }
+
+    /// 파일 어딘가에 이 글이 있는가
+    pub fn file_has(&self, w: &str) -> bool {
+        burn_text(self.src.len());
+        self.src.contains(w)
+    }
+
+    /// file_has 와 같고, 한 번 찾은 것은 다시 찾지 않는다.
+    pub fn file_says(&self, w: &'static str) -> bool {
+        let mut says = self.says.borrow_mut();
+        if let Some(s) = says.iter().find(|s| s.0 == w) {
+            return s.1;
+        }
+        let has = self.src.contains(w);
+        says.push((w, has));
+        has
     }
 
     pub fn spot(&mut self, kind: IssueKind, sev: u8, line: u32, what: impl Into<String>) {
-        let what = what.into();
-        // 한 줄에서 같은 말을 두 번 하지 않는다.
-        if self.out.spots.iter().rev().take(20).any(|s| s.kind == kind && s.line == line && s.what == what) {
-            return;
+        self.spot_if(kind, sev, line, what, None);
+    }
+
+    /// need 라는 함수가 정말 널을 돌려줄 때만 결함인 것
+    pub fn spot_if(&mut self, kind: IssueKind, sev: u8, line: u32, what: impl Into<String>, need: Option<String>) {
+        self.add(Spot { kind, sym: NONE, line, sev, what: what.into(), need, need_async: false });
+    }
+
+    pub fn add(&mut self, s: Spot) {
+        // 끝까지 보지 못하고 내린 판단은 믿을 수 없다. 한 줄에서 같은 말을 두 번 하지도 않는다.
+        let same = |o: &Spot| o.kind == s.kind && o.line == s.line && o.what == s.what;
+        if !tired() && !self.out.spots.iter().rev().take(20).any(same) {
+            self.out.spots.push(s);
         }
-        self.out.spots.push(Spot { kind, sym: NONE, line, sev, what, need: None, need_async: false });
+    }
+
+    pub fn hold(&mut self, h: Held) {
+        if self.out.held.len() < MAX_HELD {
+            self.out.held.push(h);
+        } else {
+            self.out.partial = true;
+        }
+    }
+
+    /// 순서를 따지기에 너무 긴 함수인가
+    pub fn too_long(&mut self, f: &flow::Flow) -> bool {
+        let long = f.evs.len() > MAX_EVENTS;
+        self.out.partial |= long;
+        long
     }
 
     pub fn cpp(&self) -> bool {
@@ -143,9 +217,10 @@ pub fn strip(mut n: Node) -> Node {
 pub fn visit<'t>(n: Node<'t>, f: &mut impl FnMut(Node<'t>) -> bool) {
     fn go<'t>(n: Node<'t>, f: &mut impl FnMut(Node<'t>) -> bool, depth: u32) {
         // 잎은 커서를 만들지 않는다. 노드의 절반이 넘어서 차이가 크다.
-        if depth > MAX_DEPTH || !f(n) || n.named_child_count() == 0 {
+        if depth > MAX_DEPTH || tired() || !f(n) || n.named_child_count() == 0 {
             return;
         }
+        burn(n.named_child_count() + 1);
         let mut c = n.walk();
         for ch in n.named_children(&mut c) {
             go(ch, f, depth + 1);
@@ -172,7 +247,8 @@ pub fn flat<'t>(n: Node<'t>, enter: impl Fn(Node<'t>) -> bool) -> Vec<(Node<'t>,
         let (x, up) = out[i];
         let me = seq.len();
         seq.push((x, up));
-        if x.named_child_count() > 0 && enter(x) {
+        if x.named_child_count() > 0 && !tired() && enter(x) {
+            burn(x.named_child_count());
             let kids: Vec<Node> = x.named_children(&mut c).collect();
             for k in kids.into_iter().rev() {
                 out.push((k, me));
@@ -200,7 +276,8 @@ pub fn constant(name: &str) -> bool {
 }
 
 pub fn run(kind: FileKind, root: Node, src: &str, raw: &str, name: &str, out: &mut Parsed) {
-    let mut ck = Ck { src, raw, kind, name, out: Facts::default(), nullable: vec![] };
+    let mut ck = Ck { src, raw, kind, name, out: Facts::default(), nullable: vec![], says: Default::default() };
+    LEFT.with(|l| l.set(FUEL));
     match kind {
         FileKind::Python => ck.py(root),
         FileKind::Rust => ck.rs(root),
@@ -211,6 +288,7 @@ pub fn run(kind: FileKind, root: Node, src: &str, raw: &str, name: &str, out: &m
     }
     ck.text(root);
     let Ck { out: mut facts, nullable, .. } = ck;
+    facts.partial |= tired();
 
     // 줄마다 그 줄을 담은 가장 안쪽 함수와 타입을 적어 두고 심볼을 찾는다.
     let lines = src.lines().count() + 2;

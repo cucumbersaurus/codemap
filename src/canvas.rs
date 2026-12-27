@@ -224,6 +224,8 @@ impl App {
             } else {
                 pan = scroll;
             }
+            // 끝없이 큰 값과 0 이 곱해지면 NaN 이 되어 화면이 영영 사라진다.
+            let zoom = if zoom.is_nan() { 1.0 } else { zoom.clamp(0.01, 100.0) };
             if zoom != 1.0 {
                 let w = l.cam.to_world(view, at);
                 l.cam.zoom = (l.cam.zoom * zoom).clamp(MIN_ZOOM, MAX_ZOOM);

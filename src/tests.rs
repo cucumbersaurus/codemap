@@ -331,6 +331,9 @@ fn same(fx: &Fixture, got: &Project) {
     let full = analyze::run(&fx.0, &Default::default()).unwrap();
     let (a, b) = (dump(got), dump(&full));
     if a != b {
+        let names = |p: &Project| p.files.iter().map(|f| f.path.to_string()).collect::<std::collections::BTreeSet<_>>();
+        let (x, y) = (names(got), names(&full));
+        assert!(x == y, "없어야 할 파일 {:?}, 빠진 파일 {:?}", x.difference(&y), y.difference(&x));
         let d = a.lines().zip(b.lines()).find(|(x, y)| x != y);
         panic!("부분 분석이 전체 분석과 다름: {d:?}");
     }
@@ -744,4 +747,390 @@ fn samples_match_their_answers() {
     assert!(s.missed.is_empty(), "놓침 {:#?}", s.missed);
     assert!(s.wrong.is_empty(), "오탐 {:#?}", s.wrong);
     assert!(s.by.values().map(|v| v[0]).sum::<u32>() > 100);
+}
+
+/// 남이 만든 폴더를 열어도 앱이 죽거나, 멈추거나, 폴더 밖을 읽지 않아야 한다.
+mod hostile {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    fn fifo(p: &Path) {
+        assert!(std::process::Command::new("/usr/bin/mkfifo").arg(p).status().unwrap().success());
+    }
+
+    /// 멈추면 시험 전체가 멈추므로 다른 스레드에서 돌리고 기다린다.
+    #[track_caller]
+    fn within(sec: u64, root: &Path) -> Project {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let r = root.to_path_buf();
+        std::thread::spawn(move || tx.send(analyze::run(&r, &Default::default())));
+        rx.recv_timeout(Duration::from_secs(sec)).expect("제때 끝나지 않음").unwrap()
+    }
+
+    fn paths(p: &Project) -> Vec<&str> {
+        p.files.iter().map(|f| &*f.path).collect()
+    }
+
+    /// (파일, 앞, 여는 것, 가운데, 닫는 것, 뒤)
+    const NESTS: &[(&str, &str, &str, &str, &str, &str)] = &[
+        ("paren.c", "int f(int x){return ", "(", "x", ")", ";}\n"),
+        ("block.c", "void f(){", "{", ";", "}", "}\n"),
+        ("call.c", "int f(int x){return ", "g(", "x", ")", ";}\n"),
+        ("bin.c", "int f(int x){return x", "+x", "", "", ";}\n"),
+        ("if.c", "void f(int x){", "if(x){", "g();", "}", "}\n"),
+        ("elif.c", "void f(int x){", "if(x)g();else ", "g();", "", "}\n"),
+        ("chain.cpp", "void f(A x){x", ".a()", "", "", ";}\n"),
+        ("lambda.cpp", "void f(){", "auto a=[&](){", "g();", "};", "}\n"),
+        ("ns.cpp", "", "namespace a{", "int f(){return 1;}", "}", "\n"),
+        ("paren.py", "def f(x):\n    return ", "(", "x", ")", "\n"),
+        ("call.py", "def f(x):\n    return ", "g(", "x", ")", "\n"),
+        ("list.py", "a = ", "[", "", "]", "\n"),
+        ("chain.py", "def f(x):\n    return x", ".a()", "", "", "\n"),
+        ("bin.py", "def f(x):\n    return x", "+x", "", "", "\n"),
+        ("str.py", "def f(x):\n    return ''", "+'a/b.png'", "", "", "\n"),
+        ("mod.rs", "", "mod a{", "fn f(){}", "}", "\n"),
+        ("chain.rs", "fn f(x:A){x", ".a()", "", "", ";}\n"),
+        ("call.rs", "fn f(x:A){", "g(", "x", ")", ";}\n"),
+        ("block.rs", "fn f(){", "{", "g();", "}", "}\n"),
+        ("fun.ts", "", "function f(){", "g();", "}", "\n"),
+        ("arrow.ts", "const f=", "()=>", "1", "", ";\n"),
+        ("jsx.tsx", "const f=()=>", "<a>", "x", "</a>", ";\n"),
+        ("chain.js", "function f(x){x", ".then(a)", "", "", "}\n"),
+        ("Cls.java", "", "class A{", "void f(){g();}", "}", "\n"),
+        ("Call.java", "class A{void f(){", "g(", "1", ")", ";}}\n"),
+        ("lam.kt", "fun f(){", "run{", "g()", "}", "}\n"),
+        ("chain.kt", "fun f(x:A){x", ".a()", "", "", "}\n"),
+    ];
+
+    fn nest(n: &(&str, &str, &str, &str, &str, &str), k: usize) -> String {
+        [n.1, &n.2.repeat(k), n.3, &n.4.repeat(k), n.5].concat()
+    }
+
+    #[test]
+    fn deep_nesting_does_not_crash() {
+        let fx = fixture("deep", &[("ok.py", "def fine():\n    pass\n")]);
+        for n in NESTS {
+            // 앞은 한계를 훌쩍 넘고, 뒤는 재귀가 견뎌야 하는 가장 깊은 쪽이다.
+            fx.put(&format!("far/{}", n.0), &nest(n, 60_000));
+            for k in [700, 1400, 2900] {
+                fx.put(&format!("n{k}/{}", n.0), &nest(n, k));
+            }
+        }
+        let t = Instant::now();
+        let p = within(60, &fx.0);
+        assert!(t.elapsed() < Duration::from_secs(40), "{:?}", t.elapsed());
+        assert_eq!(p.files.len(), 1 + NESTS.len() * 4);
+        assert!(p.symbols.iter().any(|s| &*s.name == "fine"));
+        // 읽지 않은 파일은 못 읽었다고 알려야 한다.
+        assert!(p.stats.parse_errors > NESTS.len() / 2, "{}", p.stats.parse_errors);
+    }
+
+    #[test]
+    fn ordinary_nesting_is_still_read() {
+        for n in NESTS {
+            let q = crate::parse::parse(FileKind::from_ext(n.0.rsplit('.').next().unwrap()), &nest(n, 40), n.0);
+            assert!(!q.error, "{}", n.0);
+        }
+    }
+
+    /// 한 함수가 수만 줄이면 일이 줄 수의 제곱으로 늘던 것들
+    #[test]
+    fn huge_functions_finish() {
+        let rep = |n: usize, f: &dyn Fn(usize) -> String| (0..n).map(f).collect::<String>();
+        let fx = fixture("huge", &[]);
+        fx.put("a.rs", &format!("fn f(v:&mut Vec<i32>){{\n{}}}\n", rep(12_000, &|i| format!("let b{i}=v[{i}].clone();let g{i}=m.lock().unwrap();h(b{i}).unwrap();\n"))));
+        fx.put("a.ts", &format!("async function f(p:any){{\n{}}}\n", rep(15_000, &|i| format!("const c{i}=await p.connect();c{i}.release();\n"))));
+        fx.put("A.java", &format!("class A{{void f(){{\n{}}}}}\n", rep(10_000, &|i| format!("FileInputStream s{i}=new FileInputStream(\"a\");String t{i}=m.get(\"k\");t{i}.trim();\n"))));
+        fx.put("a.kt", &format!("fun f(){{\n{}}}\n", rep(10_000, &|i| format!("val s{i}=File(\"a\").inputStream()\nval t{i}=m[\"k\"]!!\n"))));
+        fx.put("a.c", &format!("int f(char*p,int n){{\n{}}}\n", rep(12_000, &|i| format!("char *b{i}=malloc(n*{i});strcpy(b{i},p);free(b{i});\n"))));
+        fx.put("a.py", &rep(20_000, &|i| format!("def f{i}(x):\n    return f{}(x)\n", i + 1)));
+        let t = Instant::now();
+        let p = within(60, &fx.0);
+        assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
+        assert!(p.stats.partial >= 3, "{}", p.stats.partial);
+        assert_eq!(p.symbols.iter().filter(|s| s.name.starts_with('f')).count(), 20_005);
+    }
+
+    #[test]
+    fn endless_files_do_not_hang() {
+        let fx = fixture("pipes", &[("a.py", "x = 1\n"), ("sub/b.py", "x = 1\n"), ("odd/c.py", "x = 1\n"), ("zero/d.py", "x = 1\n")]);
+        fifo(&fx.0.join("sub/pipe.py"));
+        fifo(&fx.0.join("odd/.gitignore"));
+        symlink("/dev/zero", fx.0.join("zero/.ignore")).unwrap();
+        let p = within(20, &fx.0);
+        // 규칙을 읽을 수 없는 폴더만 건너뛴다.
+        assert_eq!(paths(&p), ["a.py", "sub/b.py"]);
+        fifo(&fx.0.join(".gitignore"));
+        assert!(paths(&within(20, &fx.0)).contains(&"a.py"));
+        // 위쪽 폴더의 규칙이 그래도 마찬가지다.
+        assert_eq!(paths(&within(20, &fx.0.join("sub"))), ["b.py"]);
+        std::fs::create_dir(fx.0.join(".git")).unwrap();
+        fifo(&fx.0.join(".git/HEAD"));
+        assert!(paths(&within(10, &fx.0)).contains(&"a.py"));
+    }
+
+    #[test]
+    fn links_do_not_lead_outside() {
+        let out = fixture("outside", &[("secret.py", "def secret():\n    pass\n")]);
+        let fx = fixture("inside", &[("a.py", "def own():\n    pass\n"), ("b.py", "x = 1\n"), ("d/c.py", "x = 1\n")]);
+        symlink(out.0.join("secret.py"), fx.0.join("link.py")).unwrap();
+        symlink(&out.0, fx.0.join("dir")).unwrap();
+        symlink("/", fx.0.join("d/root")).unwrap();
+        let (mut e, p) = analyze::Engine::open(&fx.0, &Default::default()).unwrap();
+        assert_eq!(paths(&p), ["a.py", "b.py", "d/c.py"]);
+        // 보고 있는 동안 파일이나 폴더가 링크로 바뀐다.
+        let b = fx.rm("b.py");
+        symlink(out.0.join("secret.py"), &b).unwrap();
+        let d = fx.rm("d");
+        symlink(&out.0, &d).unwrap();
+        let p = e.update(&[b, d.clone(), d.join("secret.py")], false).unwrap();
+        assert_eq!(paths(&p), ["a.py"]);
+        assert!(!p.symbols.iter().any(|s| &*s.name == "secret"));
+    }
+
+    #[test]
+    fn strange_names_survive() {
+        let long = format!("{}.py", "n".repeat(200));
+        let names = ["a b.py", "한글.py", "a\nb.py", "a\tb.py", "\u{1b}[2J.py", "#x.py", "%41.py", "-rf.py", "a'\"`$(x).py", "a..py", &long];
+        let fx = fixture("names", &[]);
+        for n in names {
+            fx.put(n, "import os\ndef f(p):\n    os.system(p)\n");
+        }
+        let (mut e, p) = analyze::Engine::open(&fx.0, &Default::default()).unwrap();
+        assert_eq!(p.files.len(), names.len());
+        let all: Vec<PathBuf> = names.iter().map(|n| fx.put(n, "def g():\n    pass\n")).collect();
+        let p = e.update(&all, false).unwrap();
+        assert_eq!(p.symbols.iter().filter(|s| &*s.name == "g").count(), names.len());
+        for i in 0..p.files.len() {
+            let v = crate::code::CodeView::load(&p, crate::code::What::Sel(crate::app::Sel::File(i as u32)), crate::settings::CodeMode::Whole, &|_| false);
+            assert_eq!(v.docs.len(), 1);
+        }
+    }
+
+    #[test]
+    fn broken_bytes_are_read() {
+        let fx = fixture("bytes", &[]);
+        for ext in ["c", "cpp", "rs", "py", "ts", "tsx", "js", "java", "kt", "json", "toml", "md"] {
+            for (i, b) in [&b""[..], b"\xff\xfe\x00d\x00e\x00f", b"\xef\xbb\xbfdef f():\n  pass\n", b"\0\0\0\0", b"\r\r\r", b"def f(\xed\xa0\x80):\n", b"\"\\", b"'''", b"/*", b"{", b"\xf0\x9f\x98"].iter().enumerate() {
+                std::fs::write(fx.0.join(format!("x{i}.{ext}")), b).unwrap();
+            }
+        }
+        std::fs::write(fx.0.join("Cargo.toml"), "[package\nname=").unwrap();
+        std::fs::write(fx.0.join("package.json"), "[".repeat(100_000)).unwrap();
+        std::fs::write(fx.0.join("tsconfig.json"), "{\"compilerOptions\":{\"paths\":{\"*\":[3,null]}}}").unwrap();
+        within(20, &fx.0);
+    }
+}
+
+#[test]
+fn changed_kinds_and_names_leave_nothing_behind() {
+    let fx = fixture("kinds", &[("a.py", "def a():\n    pass\n"), ("pkg/b.py", "def b():\n    pass\n"), ("Foo.py", "def foo():\n    pass\n"), ("한글.py", "def h():\n    pass\n")]);
+    let (mut e, _) = analyze::Engine::open(&fx.0, &Default::default()).unwrap();
+    let names = |p: &Project| p.files.iter().map(|f| f.path.to_string()).collect::<Vec<_>>();
+    // 폴더가 같은 이름의 파일로, 파일이 폴더로
+    let d = fx.rm("pkg");
+    fx.put("pkg", "글");
+    let a = fx.rm("a.py");
+    fx.put("a.py/in.py", "x = 1\n");
+    let p = e.update(&[d, a], false).unwrap();
+    assert!(!names(&p).iter().any(|n| n == "pkg/b.py" || n == "a.py"), "{:?}", names(&p));
+    assert!(names(&p).contains(&"a.py/in.py".to_string()));
+    // 대소문자만 바꾼 이름은 옛 이름으로도 열린다.
+    let old = fx.0.join("Foo.py");
+    std::fs::rename(&old, fx.0.join("foo.py")).unwrap();
+    let p = e.update(&[old, fx.0.join("foo.py")], false).unwrap();
+    assert_eq!(names(&p).iter().filter(|n| n.eq_ignore_ascii_case("foo.py")).collect::<Vec<_>>(), ["foo.py"]);
+    // 풀어쓴 한글로 온 알림
+    fx.put("한글.py", "def h2():\n    pass\n");
+    let nfd = "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}.py";
+    let p = e.update(&[fx.0.join(nfd)], false).unwrap();
+    assert_eq!(names(&p).iter().filter(|n| n.ends_with(".py") && !n.is_ascii()).count(), 1);
+    assert!(p.symbols.iter().any(|s| &*s.name == "h2"));
+}
+
+#[test]
+fn unreadable_file_is_told_and_retried() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = fixture("locked", &[("a.py", "def a():\n    pass\n"), ("b.py", "def b():\n    pass\n")]);
+    let set = |m| std::fs::set_permissions(fx.0.join("a.py"), std::fs::Permissions::from_mode(m)).unwrap();
+    set(0o000);
+    let (mut e, p) = analyze::Engine::open(&fx.0, &Default::default()).unwrap();
+    assert_eq!((p.stats.unread, p.files.len()), (1, 2));
+    set(0o644);
+    // 다른 파일이 바뀔 때 함께 다시 읽는다.
+    let p = e.update(&[fx.put("b.py", "def b2():\n    pass\n")], false).unwrap();
+    assert_eq!(p.stats.unread, 0);
+    assert!(p.symbols.iter().any(|s| &*s.name == "a"));
+}
+
+#[test]
+fn linked_root_sees_changes() {
+    let fx = fixture("real-root", &[("a.py", "def a():\n    pass\n")]);
+    let link = fx.0.with_extension("link");
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(&fx.0, &link).unwrap();
+    let (mut e, p) = analyze::Engine::open(&link, &Default::default()).unwrap();
+    std::fs::remove_file(&link).unwrap();
+    assert_eq!(p.files.len(), 1);
+    let p = e.update(&[fx.put("a.py", "def z():\n    pass\n")], false).unwrap();
+    assert!(p.symbols.iter().any(|s| &*s.name == "z"));
+}
+
+#[test]
+fn very_long_lines_are_cheap_to_color() {
+    use crate::code::{Doc, MAX_COLS};
+    let d = Doc::new(0, FileKind::Data, format!("[{}]\n", "\"가\",".repeat(300_000)));
+    let t = std::time::Instant::now();
+    for _ in 0..200 {
+        assert!(d.spans(1).iter().all(|s| s.0.end <= (MAX_COLS + 1) * 3));
+    }
+    assert!(t.elapsed().as_millis() < 500);
+    assert!(d.spans(0).is_empty() && d.spans(99).is_empty());
+    assert_eq!((d.line(0), d.line(99)), ("", ""));
+}
+
+/// 다시 돌려도 같은 순서가 나오는 난수
+pub struct Rng(pub u64);
+
+impl Rng {
+    pub fn below(&mut self, n: usize) -> usize {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((z ^ (z >> 31)) % n.max(1) as u64) as usize
+    }
+}
+
+fn sample_files() -> Vec<(String, String)> {
+    fn go(d: &std::path::Path, out: &mut Vec<(String, String)>) {
+        for e in std::fs::read_dir(d).unwrap().flatten() {
+            if e.path().is_dir() {
+                go(&e.path(), out);
+            } else if let Ok(t) = std::fs::read_to_string(e.path()) {
+                out.push((e.file_name().to_string_lossy().into_owned(), t));
+            }
+        }
+    }
+    let mut v = vec![];
+    go(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples"), &mut v);
+    v.sort();
+    v
+}
+
+/// 잘리거나 섞인 파일 하나
+fn mutate(r: &mut Rng, all: &[(String, String)], t: &str) -> String {
+    let c: Vec<char> = t.chars().collect();
+    let (a, b) = (r.below(c.len()), r.below(c.len()));
+    let (a, b) = (a.min(b), a.max(b));
+    let s = |x: &[char]| x.iter().collect::<String>();
+    let junk = ["{", "}", "(", ")", "\"", "'", "`", "\"\"\"", "/*", "가", "?.", "!!", " => ", "\\", "<", ">", "\n", "\t", "\0", "::", "${", "#", "0x", "]]"];
+    match r.below(6) {
+        0 => s(&c[..b]),
+        1 => s(&c[a..]),
+        2 => s(&c[a..b]),
+        3 => s(&c[..a]) + junk[r.below(junk.len())] + &s(&c[b..]),
+        4 => {
+            // 토큰마다 드물게 바꾼다.
+            c.iter().map(|x| if r.below(60) == 0 { junk[r.below(junk.len())].to_string() } else { x.to_string() }).collect()
+        }
+        _ => {
+            let o = &all[r.below(all.len())].1;
+            let k = o.char_indices().nth(r.below(o.chars().count())).map_or(0, |x| x.0);
+            s(&c[..a]) + &o[k..]
+        }
+    }
+}
+
+/// FUZZ=<횟수> 로 더 오래 돌려 볼 수 있다.
+fn rounds(usual: usize) -> usize {
+    std::env::var("FUZZ").ok().and_then(|n| n.parse().ok()).unwrap_or(usual)
+}
+
+#[test]
+fn damaged_files_are_read_without_panic() {
+    use rayon::prelude::*;
+    let all = sample_files();
+    (0..rounds(20)).into_par_iter().for_each(|k| {
+        for (i, (name, t)) in all.iter().enumerate() {
+            let kind = FileKind::from_ext(name.rsplit('.').next().unwrap());
+            if !kind.is_code() {
+                continue;
+            }
+            let text = mutate(&mut Rng((k * 10_007 + i) as u64), &all, t);
+            let run = || crate::parse::parse(kind, &text, name);
+            let Ok(p) = std::panic::catch_unwind(run) else { panic!("{name} {k} {i}\n{text}") };
+            let lines = text.lines().count() as u32 + 1;
+            for s in &p.syms {
+                assert!(s.line >= 1 && s.line <= s.end_line && s.end_line <= lines, "{name} {k}: {} {}..{} / {lines}", s.name, s.line, s.end_line);
+                assert!(s.parent == NONE || (s.parent as usize) < p.syms.len());
+            }
+            assert!(p.facts.spots.iter().all(|s| s.line >= 1 && s.line <= lines && (s.sym == NONE || (s.sym as usize) < p.syms.len())), "{name} {k}");
+        }
+    });
+}
+
+/// 아무렇게나 고친 뒤에도 바뀐 것만 읽은 결과가 처음부터 읽은 결과와 같아야 한다.
+#[test]
+fn random_edits_match_a_fresh_read() {
+    let all: Vec<_> = sample_files().into_iter().filter(|f| f.1.len() < 20_000).collect();
+    for seed in 0..rounds(6) {
+        let mut r = Rng(seed as u64 + 99);
+        let fx = fixture(&format!("edits{seed}"), &[("keep.py", "x = 1\n")]);
+        let (mut e, _) = analyze::Engine::open(&fx.0, &Default::default()).unwrap();
+        for step in 0..25 {
+            let mut paths = vec![];
+            for _ in 0..1 + r.below(4) {
+                let dir = ["", "a/", "a/b/", "c/", "out/", "node_modules/"][r.below(6)];
+                let (name, t) = &all[r.below(all.len())];
+                let path = format!("{dir}{name}");
+                match r.below(10) {
+                    0..=4 => {
+                        if !fx.0.join(&path).is_dir() {
+                            paths.push(fx.put(&path, &if r.below(3) == 0 { mutate(&mut r, &all, t) } else { t.clone() }));
+                        }
+                    }
+                    5 | 6 => {
+                        // 있는 파일 하나를 지우거나 옮긴다.
+                        let have: Vec<_> = ignore::Walk::new(&fx.0).flatten().filter(|e| e.path().is_file()).map(|e| e.into_path()).collect();
+                        if let Some(f) = have.get(r.below(have.len())) {
+                            if r.below(2) == 0 {
+                                std::fs::remove_file(f).unwrap();
+                            } else {
+                                let to = fx.0.join(format!("a/moved{step}.py"));
+                                std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+                                std::fs::rename(f, &to).unwrap();
+                                paths.push(to);
+                            }
+                            paths.push(f.clone());
+                        }
+                    }
+                    7 => {
+                        // 폴더째 지우거나 옮긴다. 알림은 폴더 것만 온다.
+                        let (a, b) = (fx.0.join("a"), fx.0.join("c/moved"));
+                        if a.is_dir() {
+                            if r.below(2) == 0 || b.exists() {
+                                std::fs::remove_dir_all(&a).unwrap();
+                            } else {
+                                std::fs::create_dir_all(fx.0.join("c")).unwrap();
+                                std::fs::rename(&a, &b).unwrap();
+                                paths.push(b);
+                            }
+                            paths.push(a);
+                        }
+                    }
+                    8 => paths.push(fx.put(".gitignore", ["out/\n", "a/b\n", "*.c\n", "", "!keep.py\nc\n"][r.below(5)])),
+                    _ => paths.push(fx.put(["package.json", "a/package.json", "tsconfig.json", "Cargo.toml", "a/pom.xml"][r.below(5)], "{}")),
+                }
+            }
+            if let Some(p) = e.update(&paths, false) {
+                same(&fx, &p);
+            }
+        }
+        // 마지막에는 바뀐 것이 없다고 한 갱신까지 모두 맞았는지 본다.
+        let p = e.update(&[fx.put("last.py", "def last():\n    pass\n")], false).unwrap();
+        same(&fx, &p);
+    }
 }

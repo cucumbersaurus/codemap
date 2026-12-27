@@ -90,7 +90,8 @@ pub const PRESETS: &[(&str, &str, &str)] = &[
 pub const HELP: &str = "\
 단어            이름이나 경로에 포함
 name:foo  path:src/
-lang:python     c cpp rust python image media data doc other
+lang:python     c cpp rust python typescript javascript java kotlin
+                image media data doc other
 kind:class      function method field variable enum trait macro alias file
 in>5  out=0  deg>=10     들어오는, 나가는, 전체 연결 수
 loc>300  size>100        줄 수, 크기(KB)
@@ -134,7 +135,7 @@ pub fn parse(s: &str) -> Result<Query, String> {
             _ => (false, raw),
         };
         let lower = t.to_lowercase();
-        let (cond, sc) = if let Some(i) = lower.find(['<', '>', '=']) {
+        let (cond, sc) = if let Some(i) = lower.find(['<', '>', '=']).filter(|i| !lower[..*i].contains(':')) {
             let (n, sc) = num(&lower[..i]).ok_or_else(|| format!("'{}' 은 모르는 항목입니다", &lower[..i]))?;
             let rest = &lower[i..];
             let (op, v) = [("<=", Op::Le), (">=", Op::Ge), ("<", Op::Lt), (">", Op::Gt), ("=", Op::Eq)]
@@ -342,6 +343,26 @@ mod tests {
     fn presets_parse() {
         for (name, q, _) in PRESETS {
             assert!(parse(q).is_ok(), "{name}");
+        }
+    }
+
+    #[test]
+    fn help_lists_every_language() {
+        for k in FileKind::ALL {
+            assert!(HELP.split_whitespace().any(|w| w.trim_start_matches("lang:") == k.key()), "{}", k.key());
+        }
+    }
+
+    #[test]
+    fn values_may_hold_comparison_signs() {
+        assert_eq!(parse("name:operator<=").unwrap().any[0][0].1, Cond::Name("operator<=".into()));
+        assert_eq!(parse("path:a=b/c").unwrap().any[0][0].1, Cond::Path("a=b/c".into()));
+    }
+
+    #[test]
+    fn any_text_is_answered() {
+        for q in ["-", "--", "or or", ":", "a:", "::", "std::vector", "<", "in>=<3", "in>1e999", "loc>-1", "is:", "가>3", "İn>3", "-or", "\u{0}"] {
+            let _ = parse(q);
         }
     }
 

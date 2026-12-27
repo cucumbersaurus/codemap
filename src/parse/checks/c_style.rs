@@ -220,6 +220,7 @@ impl<'a> Ck<'a> {
             Some(v) => v.dims.first().is_some_and(|d| *d == max),
             None => {
                 let decl = format!(" {name}[{max}]");
+                burn_text(self.src.len());
                 self.src.match_indices(&decl).any(|(i, _)| {
                     let next = self.src[i + decl.len()..].trim_start();
                     let head = self.src[..i].rsplit('\n').next().unwrap_or("");
@@ -666,7 +667,7 @@ impl<'a> Ck<'a> {
     }
 
     fn c_header(&mut self, root: Node<'a>, nodes: &[(Node<'a>, usize)]) {
-        let guard = self.src.contains("#pragma once")
+        let guard = self.file_says("#pragma once")
             || named(root).into_iter().find(|n| n.kind() != "comment").is_some_and(|n| matches!(n.kind(), "preproc_ifdef" | "preproc_if"));
         if !guard && !nodes.iter().all(|n| matches!(n.0.kind(), "comment" | "translation_unit")) {
             self.spot(IssueKind::HeaderHygiene, 2, 1, "두 번 끼워 넣는 것을 막는 표시가 없음 (#pragma once 나 include guard)");

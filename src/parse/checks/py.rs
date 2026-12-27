@@ -346,6 +346,9 @@ impl<'a> Ck<'a> {
         let mut seen = FxHashSet::default();
         fns.retain(|f| seen.insert(f.0.id()));
         for (n, deco) in fns {
+            if tired() {
+                return;
+            }
             let Some(body) = field(n, "body") else { continue };
             let params = field(n, "parameters").map(named).unwrap_or_default().into_iter().filter_map(|p| self.py_param(p)).collect();
             let name = field(n, "name").map(|x| self.t(x)).unwrap_or("");
@@ -385,6 +388,9 @@ impl<'a> Ck<'a> {
     fn py_body(&mut self, mut f: PyFn<'a>) {
         let body = f.body;
         f.go(self, body, 0);
+        if self.too_long(&f.flow) {
+            return;
+        }
         self.py_none(&f);
         self.py_locks(&f);
         self.py_syntax(&f);
@@ -446,8 +452,7 @@ impl<'a> Ck<'a> {
                 }
                 if u.role == Role::Deref {
                     if fl.dominates(e.branch, u.branch) {
-                        self.spot(IssueKind::NullDeref, sev, u.line, format!("{} 이 None 인지 확인하지 않고 씀. {why}", e.name));
-                        self.out.spots.last_mut().unwrap().need = need;
+                        self.spot_if(IssueKind::NullDeref, sev, u.line, format!("{} 이 None 인지 확인하지 않고 씀. {why}", e.name), need);
                     }
                     break;
                 }
@@ -482,8 +487,7 @@ impl<'a> Ck<'a> {
             }
         }
         for (sev, l, what, need) in found {
-            self.spot(IssueKind::NullDeref, sev, l, what);
-            self.out.spots.last_mut().unwrap().need = need;
+            self.spot_if(IssueKind::NullDeref, sev, l, what, need);
         }
     }
 
@@ -532,14 +536,14 @@ impl<'a> Ck<'a> {
             let id = lock_name(a.name);
             self.out.locks.push((NONE, a.line, id.clone()));
             for b in fl.evs[i + 1..].iter().filter(|e| e.role == Role::Lock && fl.inside(a.branch, e.branch)) {
-                self.out.held.push(Held { sym: NONE, line: b.line, lock: id.clone(), call: false, what: lock_name(b.name) });
+                self.hold(Held { sym: NONE, line: b.line, lock: id.clone(), call: false, what: lock_name(b.name) });
             }
             for &(name, l, _, br) in f.calls.iter().filter(|c| c.2 > i && fl.inside(a.branch, c.3) && !fl.in_lambda(c.3)) {
                 let _ = br;
                 if SLOW.contains(&name) || (name.contains('.') && matches!(tail(name), "recv" | "accept" | "sendall" | "urlopen")) {
                     self.spot(IssueKind::LockHeld, 2, l, format!("{}줄에서 잡은 {id} 을 쥔 채 {name} 를 부름", a.line));
                 } else {
-                    self.out.held.push(Held { sym: NONE, line: l, lock: id.clone(), call: true, what: tail(name).to_string() });
+                    self.hold(Held { sym: NONE, line: l, lock: id.clone(), call: true, what: tail(name).to_string() });
                 }
             }
         }
@@ -667,13 +671,13 @@ impl<'a> Ck<'a> {
                     if full == "ssl._create_unverified_context" {
                         self.spot(IssueKind::WeakSecurity, 3, l, "인증서를 확인하지 않는 연결을 만듦");
                     }
-                    if name == "run" && args(n).iter().any(|a| self.t(*a).replace(' ', "") == "debug=True") && self.src.contains("lask") {
+                    if name == "run" && args(n).iter().any(|a| self.t(*a).replace(' ', "") == "debug=True") && self.file_says("lask") {
                         self.spot(IssueKind::WeakSecurity, 2, l, "디버그 모드는 웹에서 아무 코드나 돌릴 수 있는 창을 염");
                     }
                     if full == "tempfile.mktemp" {
                         self.spot(IssueKind::WeakSecurity, 2, l, "mktemp 는 이름을 짓고 여는 사이에 다른 프로그램이 끼어들 수 있음");
                     }
-                    if name == "extractall" && self.src.contains("tarfile") && !t.contains("filter") {
+                    if name == "extractall" && self.file_says("tarfile") && !t.contains("filter") {
                         let owner = full.trim_end_matches(".extractall");
                         let zip = f.flow.evs.iter().any(|e| e.name == owner && e.val.is_some_and(|v| self.t(v).contains("ZipFile")));
                         if !zip {
@@ -762,7 +766,7 @@ impl<'a> Ck<'a> {
 
     /// 웹 요청에서 온 값이 파일, 주소, 화면으로 그대로 가는가
     fn py_web(&mut self, f: &PyFn<'a>) {
-        if !self.src.contains("request") && !f.deco.contains('.') {
+        if !self.file_says("request") && !f.deco.contains('.') {
             return;
         }
         let web = [".route(", ".get(", ".post(", ".put(", ".delete(", ".patch("].iter().any(|k| f.deco.contains(k));

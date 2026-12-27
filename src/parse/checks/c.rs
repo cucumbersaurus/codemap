@@ -519,7 +519,10 @@ impl<'a> Ck<'a> {
             !matches!(n.kind(), "expression_statement" | "return_statement" | "preproc_include" | "parameter_list" | "comment" | "enum_specifier") && (n.kind() != "declaration" || self.t(n).contains('{'))
         });
         for n in fns {
-            if let Some(f) = self.c_flow(n) {
+            if tired() {
+                return;
+            }
+            if let Some(f) = self.c_flow(n).filter(|f| !self.too_long(&f.flow)) {
                 self.c_null(&f);
                 self.c_lifetime(&f);
                 self.c_leaks(&f);
@@ -619,8 +622,7 @@ impl<'a> Ck<'a> {
                     }
                     if used {
                         if fl.dominates(e.branch, u.branch) {
-                            self.spot(IssueKind::NullDeref, sev, u.line, format!("{} 을 확인하지 않고 씀. {why}", e.name));
-                            self.out.spots.last_mut().unwrap().need = need;
+                            self.spot_if(IssueKind::NullDeref, sev, u.line, format!("{} 을 확인하지 않고 씀. {why}", e.name), need);
                         }
                         break;
                     }
@@ -711,7 +713,7 @@ impl<'a> Ck<'a> {
                             && field(o, "function").is_some_and(|x| {
                                 let name = tail(self.t(x));
                                 // 이 파일에서 string 을 값으로 돌려주는 함수
-                                matches!(name, "str" | "string" | "to_string" | "substr" | "getline") || self.src.contains(&format!("string {name}("))
+                                matches!(name, "str" | "string" | "to_string" | "substr" | "getline") || self.file_has(&format!("string {name}("))
                             }));
                     if temp && f.vars.get(e.name).is_some_and(|v| v.ptr) {
                         self.spot(IssueKind::Lifetime, 3, e.line, format!("바로 사라지는 임시 문자열을 가리킴: {}", short(o_text)));
@@ -817,6 +819,7 @@ impl<'a> Ck<'a> {
         let fl = &f.flow;
         for (i, a) in fl.evs.iter().enumerate().filter(|(_, e)| e.role == Role::Lock) {
             // `std::unique_lock<std::mutex> lk(mu);` 이 적힌 줄
+            burn_text(self.src.len());
             let decl = self.src.lines().nth(a.line as usize - 1).unwrap_or("");
             if a.note == "raii" && decl.contains("recursive") {
                 self.out.reentrant.push(lock_name(a.name));
@@ -835,7 +838,7 @@ impl<'a> Ck<'a> {
             self.out.locks.push((NONE, a.line, id.clone()));
             for (j, b) in fl.evs.iter().enumerate().skip(i + 1).filter(|(_, e)| e.role == Role::Lock && e.line > a.line) {
                 if held(j, b.branch) {
-                    self.out.held.push(Held { sym: NONE, line: b.line, lock: id.clone(), call: false, what: lock_name(b.name) });
+                    self.hold(Held { sym: NONE, line: b.line, lock: id.clone(), call: false, what: lock_name(b.name) });
                 }
             }
             for &(name, l, at, br) in f.calls.iter().filter(|c| c.2 > i) {
@@ -845,7 +848,7 @@ impl<'a> Ck<'a> {
                 if SLOW.contains(&tail(name)) {
                     self.spot(IssueKind::LockHeld, 2, l, format!("{}줄에서 잡은 {id} 을 쥔 채 {} 를 부름", a.line, tail(name)));
                 } else {
-                    self.out.held.push(Held { sym: NONE, line: l, lock: id.clone(), call: true, what: tail(name).to_string() });
+                    self.hold(Held { sym: NONE, line: l, lock: id.clone(), call: true, what: tail(name).to_string() });
                 }
             }
         }

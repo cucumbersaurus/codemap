@@ -3,7 +3,7 @@ use crate::history::{self, History};
 use crate::model::*;
 use crate::parse::{self, Parsed};
 use crate::scan::Scanned;
-use crate::{diagnose, macos, resolve, scan};
+use crate::{diagnose, files, macos, resolve, scan};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::path::{Path, PathBuf};
@@ -60,6 +60,12 @@ fn readable(f: &Scanned) -> bool {
     if f.kind.is_code() { f.size <= MAX_SOURCE } else { f.size <= MAX_TEXT && texty(&f.path) }
 }
 
+/// 파일 하나에서 난 내부 오류가 나머지 파일까지 못 보게 하지 않는다.
+fn parse_safe(f: &Scanned, b: &[u8]) -> Parsed {
+    let run = std::panic::AssertUnwindSafe(|| parse_bytes(f, b));
+    std::panic::catch_unwind(run).unwrap_or_else(|_| Parsed { error: true, ..Default::default() })
+}
+
 fn parse_bytes(f: &Scanned, b: &[u8]) -> Parsed {
     let src = String::from_utf8_lossy(b);
     if f.kind.is_code() {
@@ -93,6 +99,8 @@ pub fn run(root: &Path, progress: &Progress) -> Result<Project, String> {
 impl Engine {
     pub fn open(root: &Path, progress: &Progress) -> Result<(Engine, Project), String> {
         let t = std::time::Instant::now();
+        // 알림은 링크를 푼 경로로 오고, 상대 경로로는 위쪽 저장소를 찾지 못한다.
+        let root = &root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         if !root.is_dir() {
             return Err(format!("폴더를 열 수 없습니다: {}", root.display()));
         }
@@ -153,20 +161,22 @@ impl Engine {
         }
         let done: Vec<(String, Cached, bool)> = stale
             .par_iter()
-            .map(|f| {
-                let bytes = std::fs::read(self.root.join(&f.path)).unwrap_or_default();
+            .filter_map(|f| {
+                // 열지 못한 파일은 적어 두지 않아 다음 갱신 때 다시 해 본다.
+                let bytes = files::read(&self.root.join(&f.path), MAX_SOURCE);
+                if let Some(p) = progress {
+                    p.done.fetch_add(1, Ordering::Relaxed);
+                }
+                let bytes = bytes.ok()?;
                 let hash = parse::fingerprint(&bytes);
                 let old = self.cache.get(&f.path).filter(|c| c.hash == hash && c.kind == f.kind);
                 // 저장만 다시 하고 내용이 같으면 앞서 읽은 결과를 그대로 쓴다.
                 let parsed = match old {
                     Some(c) => c.parsed.clone(),
-                    None => Arc::new(parse_bytes(f, &bytes)),
+                    None => Arc::new(parse_safe(f, &bytes)),
                 };
-                if let Some(p) = progress {
-                    p.done.fetch_add(1, Ordering::Relaxed);
-                }
                 let c = Cached { size: f.size, mtime: f.mtime, kind: f.kind, hash, parsed };
-                (f.path.clone(), c, old.is_none())
+                Some((f.path.clone(), c, old.is_none()))
             })
             .collect();
         let mut changed = false;
@@ -191,7 +201,13 @@ impl Engine {
             }
             let Ok(r) = p.strip_prefix(&self.root) else { continue };
             let r = r.to_string_lossy().into_owned();
-            rescan |= matches!(name_of(&r), ".gitignore" | ".ignore");
+            // 무시한 폴더 안의 규칙은 여기에 영향이 없다. 패키지를 설치할 때마다 전체를 훑지 않게 한다.
+            if self.dirs.contains(r.rsplit_once('/').map_or("", |x| x.0)) {
+                let name = name_of(&r);
+                rescan |= matches!(name, ".gitignore" | ".ignore");
+                // 옆 폴더가 빌드 결과인지 알려 주는 파일이 생기거나 없어졌다.
+                rescan |= scan::MARKERS.contains(&name) && p.is_file() != self.files.iter().any(|f| f.path == r);
+            }
             if !r.is_empty() {
                 rel.push(r);
             }
@@ -247,16 +263,19 @@ impl Engine {
         }
         let full = self.root.join(r);
         let meta = std::fs::symlink_metadata(&full).ok();
+        // 대소문자나 한글 풀어쓰기만 다른 옛 이름으로도 파일이 열린다. 디스크에 적힌 이름만 남긴다.
+        if meta.as_ref().is_some_and(|m| !m.is_symlink())
+            && let Ok(real) = full.canonicalize()
+        {
+            let real = real.strip_prefix(&self.root).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+            if real != r {
+                return self.forget(r) | (!real.is_empty() && self.touch(&real));
+            }
+        }
         // finish 전까지는 목록이 정렬되어 있지 않을 수 있어 차례로 찾는다.
         let at = self.files.iter().position(|f| f.path == r);
         match meta {
-            None => {
-                let inside = format!("{r}/");
-                let n = self.files.len();
-                self.files.retain(|f| f.path != r && !f.path.starts_with(&inside));
-                self.dirs.retain(|d| d != r && !d.starts_with(&inside));
-                n != self.files.len()
-            }
+            None => self.forget(r),
             Some(m) if m.is_file() && at.is_some() => {
                 let new = scan::describe(r, &m);
                 let f = &mut self.files[at.unwrap()];
@@ -268,13 +287,44 @@ impl Engine {
                 f.mtime = new.mtime;
                 // 내용이 그대로인 저장은 여기서 걸러 그림을 다시 만들지 않는다.
                 let same = self.cache.get(r).is_some_and(|c| {
-                    size == new.size && std::fs::read(&full).is_ok_and(|b| parse::fingerprint(&b) == c.hash)
+                    size == new.size && files::read(&full, MAX_SOURCE).is_ok_and(|b| parse::fingerprint(&b) == c.hash)
                 });
                 !same
             }
-            Some(m) if m.is_dir() && self.dirs.contains(r) => false,
-            Some(_) => self.discover(r),
+            Some(m) if m.is_dir() && self.dirs.contains(r) => self.compare(r),
+            // 파일이 폴더나 링크로 바뀌었으면 앞서 적은 것을 지우고 새로 본다.
+            Some(_) => self.forget(r) | self.discover(r),
         }
+    }
+
+    /// 아는 폴더에서 온 알림. 지우고 새로 만들었거나 다른 폴더를 그 이름으로 옮겨 왔으면 안의 파일마다 알림이 오지 않는다.
+    fn compare(&mut self, r: &str) -> bool {
+        let t = scan::walk(&self.root, r, None);
+        let inside = format!("{r}/");
+        let new: FxHashMap<&str, &Scanned> = t.files.iter().map(|f| (f.path.as_str(), f)).collect();
+        let n = self.files.len();
+        self.files.retain(|f| !f.path.starts_with(&inside) || new.contains_key(f.path.as_str()));
+        let mut changed = n != self.files.len();
+        self.dirs.retain(|d| !d.starts_with(&inside));
+        self.dirs.extend(t.dirs.iter().cloned());
+        let old: FxHashMap<&str, (u64, u128)> = self.files.iter().filter(|f| f.path.starts_with(&inside)).map(|f| (f.path.as_str(), (f.size, f.mtime))).collect();
+        let add: Vec<Scanned> = t.files.iter().filter(|f| !old.contains_key(f.path.as_str())).cloned().collect();
+        let edited: Vec<&str> = t.files.iter().filter(|f| old.get(f.path.as_str()).is_some_and(|o| *o != (f.size, f.mtime))).map(|f| f.path.as_str()).collect();
+        changed |= !add.is_empty();
+        self.files.extend(add);
+        for f in edited {
+            changed |= self.touch(f);
+        }
+        changed
+    }
+
+    /// 경로와 그 아래를 목록에서 뺀다.
+    fn forget(&mut self, r: &str) -> bool {
+        let inside = format!("{r}/");
+        let n = self.files.len();
+        self.files.retain(|f| f.path != r && !f.path.starts_with(&inside));
+        self.dirs.retain(|d| d != r && !d.starts_with(&inside));
+        n != self.files.len()
     }
 
     /// 처음 보는 경로. 아는 폴더의 바로 아래까지 올라가 무시 규칙에 걸리는지 본다.
@@ -329,6 +379,7 @@ impl Engine {
         let linked = resolve::link(&self.files, &parsed);
         let mut p = assemble(&self.root, &self.files, &hash, &parsed, &linked);
         p.stats.truncated = self.truncated;
+        p.stats.unread = self.files.iter().filter(|f| f.kind.is_code() && readable(f) && !self.cache.contains_key(&f.path)).count();
         diagnose::run(&mut p, &parsed, &linked, self.history.as_ref());
         p
     }
@@ -346,6 +397,7 @@ fn assemble(
     p.stats.code_files = files.iter().filter(|f| f.kind.is_code()).count();
     p.stats.skipped_large =
         files.iter().filter(|f| f.kind.is_code() && f.size > MAX_SOURCE).count();
+    p.stats.partial = parsed.iter().filter(|p| p.facts.partial).count();
     p.stats.parse_errors = parsed.iter().filter(|p| p.error).count();
 
     let mut touched = vec![false; files.len()];

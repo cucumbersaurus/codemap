@@ -32,6 +32,7 @@ C, C++, CUDA, Rust, Python, TypeScript·JavaScript, Java, Kotlin 프로젝트의
 
 | 파일 | 하는 일 |
 |---|---|
+| `files.rs` | 분석하는 폴더의 파일을 안전하게 엶 |
 | `scan.rs`, `parse/` | 파일을 찾고, 파일마다 요소와 신호를 읽음 |
 | `parse/checks/` | 함수 안의 결함을 찾음. `c*.rs` 는 C, C++, CUDA, `py*.rs` 는 Python, `rs.rs` 는 Rust, `ts.rs` 는 TypeScript·JavaScript, `java.rs`·`kotlin.rs` 와 둘이 함께 쓰는 `jvm.rs` |
 | `resolve.rs`, `resolve/` | 이름을 실제 정의에 이음. tsconfig 의 `paths` 와 작업공간 패키지는 `resolve/ts.rs`, 자바·코틀린 패키지는 `resolve/jvm.rs` |
@@ -42,6 +43,17 @@ C, C++, CUDA, Rust, Python, TypeScript·JavaScript, Java, Kotlin 프로젝트의
 | `app.rs`, `canvas.rs`, `layout.rs` | 상태, 그래프, 배치 |
 | `right.rs`, `code.rs`, `syntax.rs` | 오른쪽 코드 화면. 경고마다 어떤 줄을 띄울지는 `code.rs` |
 | `options.rs`, `settings.rs` | 설정 창, 폴더 숨기기, 아래쪽 단축키 띠 |
+
+## 남이 만든 폴더를 열 때
+
+코드를 실행하지 않고 읽기만 하며, 일부러 망가뜨린 폴더를 열어도 앱이 죽거나 멈추지 않도록 한도를 둡니다.
+
+- 링크는 따라가지 않고, 보통 파일만 엽니다. 무시 규칙을 읽을 수 없는 폴더는 건너뜁니다.
+- 2MB 가 넘거나 3000단계보다 깊게 중첩된 소스는 구조를 읽지 않습니다. 함수 하나가 수만 줄이면 일부 검사를 건너뛰고, 왼쪽 경고 목록 위에 그 수를 적습니다.
+- git 은 이력을 읽는 데만 쓰고, 저장소 설정에 적힌 명령이나 내려받기는 막습니다. 15초가 넘으면 이력 없이 봅니다.
+- 두 번 눌러 열 때 글은 편집기로, 그림·소리·영상·PDF 는 보는 앱으로 엽니다. 나머지는 Finder 에서 보이기만 하고 실행하지 않습니다.
+
+`cargo test --profile quick` 에 이것들을 확인하는 시험이 들어 있습니다. `FUZZ=200`(망가진 파일, 아무렇게나 고치기)이나 `MONKEY=40`(화면을 아무 데나 누르기)을 앞에 붙이면 더 오래 돌립니다.
 
 분석하는 폴더에는 아무것도 쓰지 않습니다. 설정은 `~/Library/Application Support/CodeMap/` 에 있습니다.
 갱신이 얼마나 걸리는지 보려면 `CODEMAP_TRACE=1` 로 실행하세요.

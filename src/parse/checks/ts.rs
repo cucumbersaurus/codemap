@@ -278,8 +278,7 @@ impl<'a> Ck<'a> {
             _ => false,
         });
         if !asked {
-            self.spot(IssueKind::NullDeref, sev, line(n), format!("{why}: {}", short(call)));
-            self.out.spots.last_mut().unwrap().need = need;
+            self.spot_if(IssueKind::NullDeref, sev, line(n), format!("{why}: {}", short(call)), need);
         }
     }
 
@@ -315,8 +314,7 @@ impl<'a> Ck<'a> {
         // 선언을 담은 블록이 끝날 때까지 본다.
         let end = st.up(1).map_or(n.end_byte(), |u| u.end_byte());
         if let Some(l) = self.first_deref(n.end_byte(), end, name) {
-            self.spot(IssueKind::NullDeref, sev, l, format!("{name} 이 있는지 확인하지 않고 씀. {why}"));
-            self.out.spots.last_mut().unwrap().need = need;
+            self.spot_if(IssueKind::NullDeref, sev, l, format!("{name} 이 있는지 확인하지 않고 씀. {why}"), need);
         }
     }
 
@@ -564,7 +562,7 @@ impl<'a> Ck<'a> {
                 self.spot(IssueKind::LeakPath, 2, l, "그 자리에서 만든 함수를 넘겨 붙인 것이 떼어지지 않고 쌓임")
             }
             // `const [xs, setXs] = useState(…)` 의 xs 를 그 자리에서 고친다.
-            "push" | "unshift" | "splice" | "sort" | "reverse" if o.is_some_and(|o| o.kind() == "identifier") && self.src.contains("react") => {
+            "push" | "unshift" | "splice" | "sort" | "reverse" if o.is_some_and(|o| o.kind() == "identifier") && self.file_says("react") => {
                 let mut c = owner.chars();
                 let set = format!("[{owner}, set{}{}]", c.next().map(|c| c.to_uppercase().to_string()).unwrap_or_default(), c.as_str());
                 if st.fns.iter().any(|x| self.t(x.node).contains(&set)) && st.fns[1..].iter().all(|x| !x.vars.contains_key(owner)) {
@@ -578,7 +576,7 @@ impl<'a> Ck<'a> {
             "useEffect" | "useLayoutEffect" => self.ts_effect(n, first),
             _ => {}
         }
-        if self.src.contains("react") {
+        if self.file_says("react") {
             self.ts_hook(n, f, st);
         }
         if EACH.contains(&f) && o.is_some() {
@@ -743,15 +741,12 @@ impl<'a> Ck<'a> {
         }
         // 같은 파일에서 기다리던 것을 여기서만 기다리지 않음
         let whole = self.t(field(c, "function").unwrap_or(c));
-        if o.is_some() && token(st.fun().node, "async") && !whole.contains('\n') && self.src.contains(&format!("await {whole}(")) {
+        if o.is_some() && token(st.fun().node, "async") && !whole.contains('\n') && self.file_has(&format!("await {whole}(")) {
             return self.spot(IssueKind::IgnoredResult, 2, l, format!("다른 곳에서는 기다리는 {} 를 기다리지 않아 실패해도 아무도 모름", short(whole)));
         }
         // 이 프로젝트의 async 함수를 기다리지도 잡지도 않음
         if o.is_none_or(|o| self.t(o) == "this" || o.kind() == "identifier") && st.fns.len() > 1 {
-            self.spot(IssueKind::IgnoredResult, 2, l, format!("async 함수 {f} 를 기다리지 않아 실패해도 아무도 모름"));
-            let s = self.out.spots.last_mut().unwrap();
-            s.need = Some(f.to_string());
-            s.need_async = true;
+            self.add(Spot { kind: IssueKind::IgnoredResult, sym: NONE, line: l, sev: 2, what: format!("async 함수 {f} 를 기다리지 않아 실패해도 아무도 모름"), need: Some(f.to_string()), need_async: true });
         }
     }
 }

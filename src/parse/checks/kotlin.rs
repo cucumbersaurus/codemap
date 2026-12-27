@@ -181,8 +181,7 @@ impl<'a> Ck<'a> {
         if let Some(c) = self.jvm_call(v).filter(|_| ty.is_empty()) {
             let end = st.up(0).map_or(n.end_byte(), |u| u.end_byte());
             if let Some(l) = self.first_deref(n.end_byte(), end, name) {
-                self.spot(IssueKind::NullDeref, 2, l, format!("{name} 이 널인지 확인하지 않고 씀. 자바 함수 {} 는 널을 돌려주기도 함", c.name));
-                self.out.spots.last_mut().unwrap().need = Some(c.name.to_string());
+                self.spot_if(IssueKind::NullDeref, 2, l, format!("{name} 이 널인지 확인하지 않고 씀. 자바 함수 {} 는 널을 돌려주기도 함", c.name), Some(c.name.to_string()));
             }
         }
     }

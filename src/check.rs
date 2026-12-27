@@ -29,7 +29,7 @@ pub fn score(p: &Project, root: &Path) -> Score {
     let mut want: BTreeMap<(String, u32, IssueKind), bool> = BTreeMap::new();
     let mut texts: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for f in p.files.iter().filter(|f| f.kind.is_code()) {
-        let text = std::fs::read_to_string(root.join(&*f.path)).unwrap_or_default();
+        let text = crate::files::read(&root.join(&*f.path), 1 << 26).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
         for (i, l) in text.lines().enumerate() {
             for (mark, must) in [("기대: ", true), ("한계: ", false)] {
                 let Some((_, rest)) = l.split_once(mark) else { continue };
@@ -93,7 +93,7 @@ pub fn print(p: &Project, root: &Path) -> i32 {
     for (name, v) in [("모르는 항목 이름", &s.unknown), ("놓친 줄", &s.missed), ("표시가 없는데 나온 경고", &s.wrong)] {
         if !v.is_empty() {
             println!("\n{name}");
-            v.iter().for_each(|x| println!("  {x}"));
+            v.iter().for_each(|x| println!("  {}", crate::plain(x, false)));
         }
     }
     (sum[1] + sum[2] > 0 || !s.unknown.is_empty()) as i32

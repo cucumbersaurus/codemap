@@ -82,7 +82,7 @@ impl<'a> Ck<'a> {
     }
 
     fn tour_in(&mut self, n: Node<'a>, st: &mut St<'a>, l: &Lang<'a>, depth: u32) {
-        if depth > MAX_DEPTH {
+        if depth > MAX_DEPTH || tired() {
             return;
         }
         let looped = st.up(0).is_some_and(|u| (l.loops)(self, u, n));
@@ -120,6 +120,7 @@ impl<'a> Ck<'a> {
     /// from 부터 end 까지에서 name 이 처음 나오는 자리가 확인 없이 따라가는 것이면 그 줄
     pub fn first_deref(&self, from: usize, end: usize, name: &str) -> Option<u32> {
         let s = &self.src[from..end];
+        burn_text(s.len());
         let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$');
         for (i, _) in s.match_indices(name) {
             let (a, b) = (&s[..i], &s[i + name.len()..]);
@@ -231,5 +232,6 @@ impl<'a> Ck<'a> {
 }
 
 pub fn line_at(src: &str, at: usize) -> u32 {
+    burn_text(at);
     src.as_bytes()[..at].iter().filter(|b| **b == b'\n').count() as u32 + 1
 }

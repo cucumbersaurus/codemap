@@ -687,17 +687,21 @@ impl Loaded {
             return self.reveal(s);
         }
         let path = self.p.abs(f);
+        let binary = crate::files::head(&path, 4096).map_or(true, |b| b.contains(&0));
+        let how = open_as(&n.path, binary);
+        if how == How::Show {
+            return self.reveal(s);
+        }
         let line = if let Sel::Sym(s) = s { self.p.symbols[s as usize].line } else { 1 };
         let mut cmd = std::process::Command::new("/usr/bin/open");
-        let text = n.kind.is_code() || matches!(n.kind, FileKind::Data | FileKind::Doc);
-        if text && Path::new("/Applications/Visual Studio Code.app").exists() {
+        if how == How::Text && Path::new("/Applications/Visual Studio Code.app").exists() {
             let esc: String = path
                 .to_string_lossy()
                 .bytes()
                 .map(|b| if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
                 .collect();
             cmd.arg(format!("vscode://file{esc}:{line}"));
-        } else if n.kind.is_code() {
+        } else if how == How::Text {
             cmd.arg("-t").arg(path);
         } else {
             cmd.arg(path);
@@ -718,7 +722,34 @@ impl Loaded {
     }
 }
 
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum How {
+    /// 글 편집기로 연다.
+    Text,
+    /// 그 형식을 보는 앱으로 연다.
+    View,
+    /// Finder 에서 보이기만 한다.
+    Show,
+}
+
+/// 남이 만든 폴더의 파일을 두 번 누르는 것만으로 무언가 실행되면 안 된다.
+/// `open` 은 `.command` 나 앱, 설치 파일을 그대로 실행하므로 보기만 하는 형식을 정해 두고 나머지는 Finder 에 맡긴다.
+fn open_as(name: &str, binary: bool) -> How {
+    let ext = name.rsplit_once('.').map(|x| x.1.to_ascii_lowercase()).unwrap_or_default();
+    match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "tif" | "tiff" | "webp" | "heic" | "ico" | "icns" | "psd" | "tga" | "pdf" => How::View,
+        "wav" | "mp3" | "ogg" | "flac" | "m4a" | "aac" | "mid" | "mp4" | "mov" | "avi" | "mkv" | "webm" => How::View,
+        _ if binary => How::Show,
+        // html 과 svg 도 브라우저로 열면 안에 든 스크립트가 돌아 글로 연다.
+        _ => How::Text,
+    }
+}
+
 fn run_detached(mut c: std::process::Command) {
+    // 시험이 아무 데나 눌러도 다른 앱이 뜨지 않게 한다.
+    if cfg!(test) {
+        return;
+    }
     // 좀비 프로세스가 남지 않도록 끝날 때까지 다른 스레드에서 기다린다.
     if let Ok(mut ch) = c.spawn() {
         std::thread::spawn(move || ch.wait());
@@ -902,7 +933,7 @@ impl App {
         self.recent.insert(0, root);
         self.recent.truncate(8);
         if self.boot.shot.is_none() {
-            let s: Vec<_> = self.recent.iter().map(|p| p.to_string_lossy()).collect();
+            let s: Vec<_> = self.recent.iter().map(|p| p.to_string_lossy()).filter(|p| settings::listable(p)).collect();
             settings::write("recent.txt", &s.join("\n"));
         }
         self.run_query(ctx, false);
@@ -1059,6 +1090,9 @@ impl App {
     }
 
     fn pick_folder(&mut self, ctx: &egui::Context) {
+        if cfg!(test) {
+            return;
+        }
         let mut d = rfd::FileDialog::new().set_title("코드 폴더 선택");
         if let Some(p) = self.recent.first().and_then(|r| r.parent()) {
             d = d.set_directory(p);
@@ -1164,7 +1198,7 @@ impl App {
             }
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("PNG").on_hover_text("지금 화면을 그림으로 저장").clicked() {
-                    if let Some(p) = rfd::FileDialog::new().set_file_name("codemap.png").save_file() {
+                    if let Some(p) = (!cfg!(test)).then(|| rfd::FileDialog::new().set_file_name("codemap.png").save_file()).flatten() {
                         self.save_png(&ctx, p, false);
                     }
                 }
@@ -1243,6 +1277,12 @@ impl App {
             let mut line = format!("파일 {}개 · 코드 {}개 · 요소 {}개", st.scanned, st.code_files, l.p.symbols.len());
             if st.parse_errors > 0 {
                 line += &format!("\n문법을 일부 못 읽은 파일 {}개", st.parse_errors);
+            }
+            if st.partial > 0 {
+                line += &format!("\n너무 커서 일부 검사를 건너뛴 파일 {}개", st.partial);
+            }
+            if st.unread > 0 {
+                line += &format!("\n열지 못한 파일 {}개", st.unread);
             }
             if st.skipped_large > 0 {
                 line += &format!("\n2MB 가 넘어 구조를 읽지 않은 파일 {}개", st.skipped_large);
@@ -1796,6 +1836,19 @@ mod tests {
     use super::*;
     use eframe::egui::{Event, PointerButton, RawInput, Shape as Drawn, pos2};
 
+    #[test]
+    fn double_click_never_runs_a_file() {
+        for f in ["run.command", "x.terminal", "a.sh", "tool", "Makefile", "x.html", "x.svg", "a.webloc", "x.inetloc", "b.workflow", "a.py", "x.jar", "a.png.command"] {
+            assert_eq!(open_as(f, false), How::Text, "{f}");
+            assert_eq!(open_as(f, true), How::Show, "{f}");
+        }
+        for f in ["a.dmg", "a.pkg", "a.jar", "Tool"] {
+            assert_eq!(open_as(f, true), How::Show, "{f}");
+        }
+        assert_eq!(open_as("A.PNG", true), How::View);
+        assert_eq!(open_as("a.pdf", true), How::View);
+    }
+
     struct Bench {
         ctx: egui::Context,
         app: App,
@@ -1909,6 +1962,98 @@ mod tests {
 
         fn has(&mut self, text: &str) -> bool {
             self.frame(vec![]).iter().any(|t| t.0.contains(text))
+        }
+    }
+
+    /// 어떤 폴더든 두 배치 모두로 그려 본다: CODEMAP_DIR=<폴더> cargo test -- --ignored draws_any
+    #[test]
+    #[ignore]
+    fn draws_any_folder() {
+        let dir = std::env::var("CODEMAP_DIR").expect("CODEMAP_DIR");
+        let mut b = bench("any");
+        let t = Instant::now();
+        let p = crate::analyze::run(Path::new(&dir), &Default::default()).unwrap();
+        let read = t.elapsed();
+        let ctx = b.ctx.clone();
+        b.app.opened(&ctx, p);
+        b.rest();
+        b.key(Key::L, Modifiers::NONE);
+        b.click_at(pos2(700.0, 700.0));
+        for i in 0..20 {
+            let l = b.app.loaded.as_mut().unwrap();
+            l.select(Sel::File((i * 97 % l.p.files.len()) as u32));
+            b.frame(vec![]);
+        }
+        println!("{dir}: 읽기 {read:?}, 모두 {:?}", t.elapsed());
+    }
+
+    /// 아무 데나 누르고 치고 끌고, 그 사이에 프로젝트가 바뀌어도 죽지 않아야 한다.
+    #[test]
+    fn random_use_does_not_crash() {
+        // MONKEY=<횟수> 로 더 오래 돌려 볼 수 있다.
+        let rounds: u64 = std::env::var("MONKEY").ok().and_then(|n| n.parse().ok()).unwrap_or(2);
+        for seed in 0..rounds {
+            let mut r = crate::tests::Rng(seed * 7919 + 1);
+            let mut b = bench(&format!("monkey{seed}"));
+            let ctx = b.ctx.clone();
+            for step in 0..400 {
+                b.time += 0.2;
+                b.mods = [Modifiers::NONE, Modifiers::NONE, Modifiers::NONE, Modifiers::COMMAND, Modifiers::SHIFT][r.below(5)];
+                let at = pos2(r.below(b.size.x as usize) as f32, r.below(b.size.y as usize) as f32);
+                match r.below(12) {
+                    0..=4 => b.click_at(at),
+                    5 => {
+                        let to = pos2(r.below(1200) as f32, r.below(800) as f32);
+                        let m = b.mods;
+                        let press = |p, pressed| Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: m };
+                        b.frame(vec![Event::PointerMoved(at), press(at, true)]);
+                        b.frame(vec![Event::PointerMoved(to)]);
+                        b.frame(vec![press(to, false)]);
+                    }
+                    6 => {
+                        let modifiers = b.mods;
+                        let d = [1e9, -1e9, 50.0, -50.0, 0.0][r.below(5)];
+                        b.frame(vec![Event::PointerMoved(at), Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(d, d), phase: egui::TouchPhase::Move, modifiers, source: egui::MouseWheelSource::Unknown }]);
+                    }
+                    7 => {
+                        b.frame(vec![Event::PointerMoved(at), Event::Zoom([0.0, 1e-6, 0.5, 3.0, 1e6][r.below(5)])]);
+                    }
+                    8 => {
+                        let k = [Key::Escape, Key::Enter, Key::F, Key::L, Key::Num0, Key::OpenBracket, Key::CloseBracket, Key::Comma, Key::ArrowDown, Key::Tab, Key::Backspace, Key::R, Key::S, Key::Space, Key::H][r.below(15)];
+                        let m = b.mods;
+                        b.key(k, m);
+                    }
+                    9 => {
+                        b.frame(vec![Event::Text(["is:hub", "가", "in>", "-", "a or ", "**/", "[", "\u{0}"][r.below(8)].into())]);
+                    }
+                    10 => {
+                        b.size = [vec2(1200.0, 1600.0), vec2(300.0, 200.0), vec2(1.0, 1.0), vec2(3000.0, 700.0)][r.below(4)];
+                        b.frame(vec![]);
+                    }
+                    _ => {
+                        let f = b.dir.join(["a.py", "b.py", "c.py", "n/d.py"][r.below(4)]);
+                        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+                        if r.below(3) == 0 {
+                            let _ = std::fs::remove_file(&f);
+                        } else {
+                            std::fs::write(&f, format!("import b\ndef f{step}(x):\n    return b.g(x)\n").repeat(r.below(4))).unwrap();
+                        }
+                        // 반만 알린다. 나머지 반은 화면이 디스크보다 뒤처진 상태다.
+                        if r.below(2) == 0 {
+                            let p = crate::analyze::run(&b.dir, &Default::default()).unwrap();
+                            if b.app.loaded.is_some() {
+                                b.app.updated(&ctx, p);
+                            } else {
+                                b.app.opened(&ctx, p);
+                            }
+                        }
+                    }
+                }
+                b.mods = Modifiers::NONE;
+                if let Some(l) = &b.app.loaded {
+                    assert!(l.cam.zoom.is_finite() && l.cam.zoom > 0.0 && l.cam.center.x.is_finite(), "{seed} {step} {:?}", l.cam.zoom);
+                }
+            }
         }
     }
 

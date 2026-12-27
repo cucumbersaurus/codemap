@@ -169,7 +169,7 @@ impl<'a> Ck<'a> {
             "run" if c.args.is_empty() && (base == "Thread" || c.owner.starts_with("new Thread(") || c.owner.starts_with("Thread(") || c.owner.starts_with("Thread {")) => {
                 self.spot(IssueKind::OddCondition, 3, l, "run 은 새 스레드를 띄우지 않고 이 자리에서 돎. start 를 부르세요")
             }
-            "wait" if c.args.len() <= 1 && st.depth() == 0 && (self.t(st.fun().node).contains("synchronized") || matches!(c.owner, "" | "this")) && self.src.contains("notify") => {
+            "wait" if c.args.len() <= 1 && st.depth() == 0 && (self.t(st.fun().node).contains("synchronized") || matches!(c.owner, "" | "this")) && self.file_says("notify") => {
                 self.spot(IssueKind::ThreadShared, 2, l, "wait 는 까닭 없이 깨어나기도 해서 조건을 while 로 다시 봐야 함")
             }
             "await" if base == "Condition" && st.depth() == 0 => self.spot(IssueKind::ThreadShared, 2, l, "await 는 까닭 없이 깨어나기도 해서 조건을 while 로 다시 봐야 함"),
@@ -269,7 +269,7 @@ impl<'a> Ck<'a> {
         for (at, o) in inner {
             let what = self.jvm_lock_id(o, st);
             if what != id {
-                self.out.held.push(Held { sym: NONE, line: at, lock: id.clone(), call: false, what });
+                self.hold(Held { sym: NONE, line: at, lock: id.clone(), call: false, what });
             }
         }
         for (at, o, f) in calls {
@@ -278,7 +278,7 @@ impl<'a> Ck<'a> {
             if file || SLOW.contains(&full.as_str()) || f == "runBlocking" || f.ends_with("Blocking") {
                 self.spot(IssueKind::LockHeld, 2, at, format!("{l}줄에서 잡은 {} 을 쥔 채 {full} 를 부름", tail(&id)));
             } else {
-                self.out.held.push(Held { sym: NONE, line: at, lock: id.clone(), call: true, what: f.to_string() });
+                self.hold(Held { sym: NONE, line: at, lock: id.clone(), call: true, what: f.to_string() });
             }
         }
     }
@@ -390,7 +390,7 @@ impl<'a> Ck<'a> {
     /// 도는 목록을 그 안에서 바꾸는 것
     pub fn jvm_mutates(&mut self, over: &'a str, body: Node<'a>, st: &St<'a>) {
         let name = [".keySet()", ".values()", ".entrySet()", ".keys", ".values", ".entries"].iter().find_map(|s| over.strip_suffix(s)).unwrap_or(over);
-        if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '.')) || name.chars().all(|c| c.is_numeric()) || st.var(name).is_some_and(|v| [v.ty, v.val.map_or("", |x| self.t(x))].iter().any(|t| t.contains("Concurrent") || t.contains("CopyOnWrite"))) || self.src.contains("CopyOnWriteArray") {
+        if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '.')) || name.chars().all(|c| c.is_numeric()) || st.var(name).is_some_and(|v| [v.ty, v.val.map_or("", |x| self.t(x))].iter().any(|t| t.contains("Concurrent") || t.contains("CopyOnWrite"))) || self.file_says("CopyOnWriteArray") {
             return;
         }
         let nodes = flat(body, |x| !matches!(x.kind(), "class_body"));

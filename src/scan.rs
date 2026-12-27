@@ -1,4 +1,5 @@
 //! 프로젝트 폴더를 훑어 파일 목록을 만든다.
+use crate::files;
 use crate::model::FileKind;
 use ignore::WalkBuilder;
 use rustc_hash::FxHashSet;
@@ -17,6 +18,9 @@ pub struct Scanned {
 /// 이보다 많으면 나머지는 버리고 화면에 알린다.
 const MAX_FILES: usize = 300_000;
 const MAX_CODE: usize = 30_000;
+
+/// is_generated_dir 가 보는 파일
+pub const MARKERS: &[&str] = &["package.json", "pom.xml", "build.gradle", "build.gradle.kts", "pyvenv.cfg", "CMakeCache.txt", "CACHEDIR.TAG"];
 
 /// 내려받거나 빌드로 생긴 폴더. 프로젝트 자신의 코드가 아니다.
 fn is_generated_dir(p: &Path) -> bool {
@@ -74,14 +78,21 @@ pub fn walk(root: &Path, at: &str, depth: Option<usize>) -> Tree {
     let start = if at.is_empty() { root.to_path_buf() } else { root.join(at) };
     let out: Mutex<Tree> = Mutex::default();
     let top = start.clone();
+    // 여기나 위쪽의 규칙을 읽을 수 없으면 규칙 없이 훑는다. 아래쪽 폴더라면 그 폴더만 건너뛴다.
+    // 라이브러리는 parents 를 꺼도 다른 규칙이 켜져 있으면 위쪽 폴더의 파일을 연다.
+    let rules = start.ancestors().all(files::rules_ok);
     WalkBuilder::new(&start)
         .require_git(false)
         .follow_links(false)
+        .parents(rules)
+        .ignore(rules)
+        .git_ignore(rules)
+        .git_exclude(rules)
         .max_depth(depth)
         .threads(if depth.is_some() { 1 } else { 4 })
         .filter_entry(move |e| {
             let is_dir = e.file_type().is_some_and(|t| t.is_dir());
-            !is_dir || e.path() == top || !is_generated_dir(e.path())
+            !is_dir || e.path() == top || (!is_generated_dir(e.path()) && files::rules_ok(e.path()))
         })
         .build_parallel()
         .run(|| {

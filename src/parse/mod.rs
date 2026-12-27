@@ -14,6 +14,7 @@ pub use signals::{Sig, Signal};
 use crate::model::{EdgeKind, FileKind, NONE, SymKind};
 use rustc_hash::FxHashMap;
 use std::hash::{Hash, Hasher};
+use std::ops::ControlFlow;
 use tree_sitter::{Node, Parser};
 
 /// `.` 앞에 있는 것이 무엇인지
@@ -327,6 +328,9 @@ pub fn fields<'t>(n: Node<'t>, name: &str) -> Vec<Node<'t>> {
 
 /// 이보다 깊은 구문 트리는 생성된 코드로 보고 더 들어가지 않는다.
 pub const MAX_DEPTH: u32 = 1500;
+/// 이보다 깊게 중첩된 파일은 구조를 읽지 않는다. 사람이 쓴 코드는 백 단계를 넘기도 어렵다.
+const MAX_TREE: u32 = 3000;
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Default)]
 struct Metrics {
@@ -543,7 +547,15 @@ pub fn parse(kind: FileKind, raw: &str, name: &str) -> Parsed {
     let tree = PARSER.with(|p| {
         let mut p = p.borrow_mut();
         p.set_language(&lang).ok()?;
-        p.parse(src, None)
+        // 문법 분석기가 한 파일에 붙들리면 그 파일만 포기한다.
+        let start = std::time::Instant::now();
+        let mut late = |_: &tree_sitter::ParseState| if start.elapsed() > PATIENCE { ControlFlow::Break(()) } else { ControlFlow::Continue(()) };
+        let opt = tree_sitter::ParseOptions::new().progress_callback(&mut late);
+        let tree = p.parse_with_options(&mut |i, _| &src.as_bytes()[i.min(src.len())..], None, Some(opt));
+        if tree.is_none() {
+            p.reset();
+        }
+        tree
     });
     let mut cx = Cx {
         src,
@@ -569,6 +581,11 @@ pub fn parse(kind: FileKind, raw: &str, name: &str) -> Parsed {
     };
     let root = tree.root_node();
     cx.out.error = root.has_error();
+    // 끝없이 중첩된 파일을 따라 내려가면 스택이 넘쳐 앱이 통째로 죽는다.
+    if too_deep(&tree) {
+        cx.out.error = true;
+        return cx.out;
+    }
     match kind {
         FileKind::Python => cx.py_file(root, name),
         FileKind::Rust => cx.rs_file(root),
@@ -581,6 +598,28 @@ pub fn parse(kind: FileKind, raw: &str, name: &str) -> Parsed {
     let mut out = cx.out;
     checks::run(kind, root, src, raw, name, &mut out);
     out
+}
+
+/// 뿌리에서 가장 먼 잎까지가 MAX_TREE 보다 먼가. 이 함수만은 재귀하지 않아야 한다.
+fn too_deep(tree: &tree_sitter::Tree) -> bool {
+    let mut c = tree.walk();
+    let mut depth = 0;
+    loop {
+        // 아래에 든 노드가 남은 깊이보다 적으면 내려가 볼 것도 없다. 거의 모든 가지가 여기서 끝난다.
+        if depth + c.node().descendant_count() as u32 > MAX_TREE && c.goto_first_child() {
+            depth += 1;
+            if depth > MAX_TREE {
+                return true;
+            }
+            continue;
+        }
+        while !c.goto_next_sibling() {
+            if !c.goto_parent() {
+                return false;
+            }
+            depth -= 1;
+        }
+    }
 }
 
 pub fn fingerprint(b: &[u8]) -> u64 {

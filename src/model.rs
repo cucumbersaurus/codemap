@@ -382,6 +382,10 @@ pub struct Stats {
     pub skipped_large: usize,
     pub truncated: bool,
     pub parse_errors: usize,
+    /// 열 수 없거나 읽는 중에 바뀐 소스
+    pub unread: usize,
+    /// 너무 커서 일부 검사를 건너뛴 소스
+    pub partial: usize,
     pub millis: u128,
 }
 

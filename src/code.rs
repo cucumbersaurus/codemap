@@ -5,7 +5,6 @@ use crate::settings::CodeMode;
 use crate::syntax::{self, Class, State};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::hash::{Hash, Hasher};
-use std::io::Read;
 use std::ops::Range;
 
 /// 코드 화면이 무엇에 대한 것인지
@@ -229,8 +228,7 @@ impl Doc {
         if n.bundle > 0 || !(n.kind.is_code() || matches!(n.kind, FileKind::Data | FileKind::Doc | FileKind::Other)) {
             return None;
         }
-        let mut b = vec![];
-        std::fs::File::open(p.abs(f)).ok()?.take(MAX_BYTES).read_to_end(&mut b).ok()?;
+        let b = crate::files::head(&p.abs(f), MAX_BYTES).ok()?;
         if b.iter().take(4096).any(|&c| c == 0) {
             return None;
         }
@@ -244,11 +242,15 @@ impl Doc {
     }
 
     pub fn line(&self, n: u32) -> &str {
-        self.lines.get(n as usize - 1).map_or("", |r| &self.text[r.start as usize..r.end as usize])
+        self.lines.get((n as usize).wrapping_sub(1)).map_or("", |r| &self.text[r.start as usize..r.end as usize])
     }
 
     pub fn spans(&self, n: u32) -> Vec<(Range<usize>, Class)> {
-        syntax::line(self.kind, self.line(n), self.states[n as usize - 1]).0
+        let Some(&st) = self.states.get((n as usize).wrapping_sub(1)) else { return vec![] };
+        // 한 줄이 수 메가바이트인 파일도 있다. 화면에 나올 만큼만 색을 정한다.
+        let l = self.line(n);
+        let end = l.char_indices().nth(MAX_COLS + 1).map_or(l.len(), |c| c.0);
+        syntax::line(self.kind, &l[..end], st).0
     }
 }
 

@@ -62,6 +62,11 @@ pub const BUNDLES: &[(&str, &[&str])] = &[
     ("테스트", &["tests/", "test/", "test_*.py", "*_test.py", "conftest.py", "*_test.c", "*_test.cpp", "*_test.rs"]),
 ];
 
+/// `NaN` 은 숫자로 읽히지만 clamp 를 그대로 지나 화면 계산을 모두 망친다.
+fn number(v: &str, old: f32) -> f32 {
+    v.parse().ok().filter(|n: &f32| n.is_finite()).unwrap_or(old)
+}
+
 impl Settings {
     pub fn parse(text: &str) -> Settings {
         let mut s = Settings::default();
@@ -71,8 +76,8 @@ impl Settings {
                 "live" => s.live = v != "off",
                 "sym_code" => s.sym_code = CodeMode::from_key(v).unwrap_or(s.sym_code),
                 "issue_code" => s.issue_code = CodeMode::from_key(v).unwrap_or(s.issue_code),
-                "code_font" => s.code_font = v.parse().unwrap_or(s.code_font).clamp(8.0, 20.0),
-                "split" => s.split = v.parse().unwrap_or(s.split).clamp(0.15, 0.7),
+                "code_font" => s.code_font = number(v, s.code_font).clamp(8.0, 20.0),
+                "split" => s.split = number(v, s.split).clamp(0.15, 0.7),
                 "hints" => s.hints = v != "off",
                 "hide" if !v.trim().is_empty() => s.hide.push(v.to_string()),
                 _ => {}
@@ -180,7 +185,24 @@ pub fn write(name: &str, text: &str) {
     }
     let Some(f) = data_file(name) else { return };
     let _ = std::fs::create_dir_all(f.parent().unwrap());
-    let _ = std::fs::write(f, text);
+    let _ = replace(&f, text);
+}
+
+/// 다 적은 뒤에 이름을 바꾼다. 적는 도중에 꺼져도 앞서 저장한 것이 남는다.
+fn replace(f: &Path, text: &str) -> std::io::Result<()> {
+    // 링크로 걸어 둔 설정 파일은 링크를 남기고 가리키는 쪽을 바꾼다.
+    let f = &f.canonicalize().unwrap_or_else(|_| f.to_path_buf());
+    let new = f.with_extension(format!("{}.new", std::process::id()));
+    let done = std::fs::write(&new, text).and_then(|_| std::fs::rename(&new, f));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&new);
+    }
+    done
+}
+
+/// 목록 파일은 줄과 탭으로 나뉜다. 이름에 그것이 들어 있으면 적을 수 없다.
+pub fn listable(p: &str) -> bool {
+    !p.contains(['\n', '\r', '\t'])
 }
 
 /// 프로젝트마다 숨긴 폴더. 한 줄에 `프로젝트<탭>폴더` 하나씩 적는다.
@@ -193,7 +215,7 @@ pub fn with_hidden(text: &str, root: &Path, paths: &[String]) -> String {
     let root = root.to_string_lossy();
     let mut out: String =
         text.lines().filter(|l| l.split_once('\t').is_some_and(|x| x.0 != root)).map(|l| format!("{l}\n")).collect();
-    for p in paths {
+    for p in paths.iter().filter(|p| listable(&root) && listable(p)) {
         out += &format!("{root}\t{p}\n");
     }
     out
@@ -212,6 +234,37 @@ mod tests {
         // 앞선 버전이 남긴 파일
         let old = Settings::parse("goal=safe\nlive=on\n");
         assert_eq!(old, Settings { goal: Goal::Safe, ..Default::default() });
+    }
+
+    #[test]
+    fn broken_values_fall_back() {
+        for v in ["NaN", "inf", "-inf", "", "x"] {
+            let s = Settings::parse(&format!("code_font={v}\nsplit={v}\n"));
+            assert_eq!(s, Settings::default(), "{v}");
+        }
+        let s = Settings::parse("code_font=1e30\nsplit=-5\n");
+        assert_eq!((s.code_font, s.split), (20.0, 0.15));
+    }
+
+    #[test]
+    fn names_cannot_forge_list_lines() {
+        let a = Path::new("/p/a");
+        let t = with_hidden("", a, &["ok".into(), "x\n/p/b\tsecret".into(), "t\tab".into()]);
+        assert_eq!(t, "/p/a\tok\n");
+        assert_eq!(with_hidden("", Path::new("/p/x\n/p/b"), &["y".into()]), "");
+    }
+
+    #[test]
+    fn saving_replaces_whole_file() {
+        let d = std::env::temp_dir().join(format!("codemap-set-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("settings.txt");
+        replace(&f, "long old text").unwrap();
+        replace(&f, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "new");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+        assert!(replace(&d.join("none/settings.txt"), "x").is_err());
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

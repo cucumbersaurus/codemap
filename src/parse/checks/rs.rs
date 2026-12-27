@@ -78,7 +78,7 @@ impl<'a> Ck<'a> {
             .filter(|f| field(*f, "type").is_some_and(|t| self.t(t).trim_start_matches("std::sync::atomic::").trim_start_matches("atomic::").strip_prefix("Atomic").is_some_and(|r| !r.starts_with("Cell"))))
             .filter_map(|f| field(f, "name").map(|x| (self.t(x), line(f))))
             .collect();
-        let busy = v.iter().any(|x| self.src.contains(&format!("{}.fetch_", x.0)));
+        let busy = v.iter().any(|x| self.file_has(&format!("{}.fetch_", x.0)));
         if v.len() >= 2 && busy && !attrs.contains("align(") {
             let names: Vec<&str> = v.iter().map(|x| x.0).collect();
             self.spot(IssueKind::FalseSharing, 1, v[1].1, format!("{name} 안에 Atomic {} 이 붙어 있을 수 있어, 하나를 고치면 다른 것을 읽는 코어도 줄을 다시 받음", names.join(", ")));
@@ -226,7 +226,7 @@ impl<'a> Ck<'a> {
         let end = range.split("..").nth(1).unwrap_or("").trim_start_matches('=');
         // 조각이나 Vec 을 통째로 돌면 길이를 안다.
         let whole = range.trim_start_matches('&').trim_end_matches(".iter()");
-        let known = count || [": &[", ": &Vec<", ": Vec<"].iter().any(|k| self.src.contains(&format!("({whole}{k}")) || self.src.contains(&format!(", {whole}{k}")));
+        let known = count || [": &[", ": &Vec<", ": Vec<"].iter().any(|k| self.file_has(&format!("({whole}{k}")) || self.file_has(&format!(", {whole}{k}")));
         let every = !nodes.iter().any(|n| matches!(n.0.kind(), "continue_expression" | "break_expression"));
         // 몇 번 돌지 아는데 자리를 미리 잡지 않은 Vec
         for &(n, up) in &nodes {
@@ -235,7 +235,7 @@ impl<'a> Ck<'a> {
             }
             let Some(o) = field(n, "function").and_then(|f| self.t(f).strip_suffix(".push")) else { continue };
             let bare = lets.get(o).filter(|v| matches!(v.0, "Vec::new()" | "vec![]") && v.1 < depth);
-            if let Some(v) = bare.filter(|_| known && every && int(end).is_none_or(|n| n > 64) && !self.src.contains(&format!("{o}.reserve("))) {
+            if let Some(v) = bare.filter(|_| known && every && int(end).is_none_or(|n| n > 64) && !self.file_has(&format!("{o}.reserve("))) {
                 self.spot(IssueKind::CopyCost, 1, v.2, format!("{o} 이 몇 개까지 찰지 아는데 Vec::new() 로 시작해 자랄 때마다 옮김. with_capacity 를 쓰세요"));
             }
         }
@@ -277,6 +277,10 @@ impl<'a> Ck<'a> {
             self.out.locks.push((NONE, line(x), id.clone()));
             let end = nodes.get(up).map_or(0, |b| b.0.end_byte());
             for &(y, _) in nodes[i + 1..].iter().filter(|y| y.0.start_byte() >= x.end_byte() && y.0.start_byte() < end) {
+                if tired() {
+                    return;
+                }
+                burn(4);
                 let t = self.t(y);
                 match y.kind() {
                     "call_expression" => {
@@ -285,11 +289,11 @@ impl<'a> Ck<'a> {
                             break;
                         }
                         if let Some(o) = f.strip_suffix(".lock").filter(|o| !o.contains('(')) {
-                            self.out.held.push(Held { sym: NONE, line: line(y), lock: id.clone(), call: false, what: lock_name(o) });
+                            self.hold(Held { sym: NONE, line: line(y), lock: id.clone(), call: false, what: lock_name(o) });
                         } else if f.ends_with("thread::sleep") || f.ends_with("TcpStream::connect") || f.ends_with("Command::new") {
                             self.spot(IssueKind::LockHeld, 2, line(y), format!("{}줄에서 잡은 {id} 을 쥔 채 {f} 를 부름", line(x)));
                         } else {
-                            self.out.held.push(Held { sym: NONE, line: line(y), lock: id.clone(), call: true, what: tail(f).to_string() });
+                            self.hold(Held { sym: NONE, line: line(y), lock: id.clone(), call: true, what: tail(f).to_string() });
                         }
                     }
                     "await_expression" => {

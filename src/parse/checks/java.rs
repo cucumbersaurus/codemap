@@ -271,8 +271,7 @@ impl<'a> Ck<'a> {
             // 널을 기본 타입에 담으면 그 자리에서 죽는다.
             if matches!(ty, "int" | "long" | "double" | "float" | "boolean") {
                 if let Some((why, need)) = self.java_may_null(v, st).filter(|x| x.1.is_none()) {
-                    self.spot(IssueKind::NullDeref, 2, line(d), format!("널이 {ty} 로 바뀌며 죽음. {why}"));
-                    self.out.spots.last_mut().unwrap().need = need;
+                    self.spot_if(IssueKind::NullDeref, 2, line(d), format!("널이 {ty} 로 바뀌며 죽음. {why}"), need);
                 }
             }
             if ty == "long" {
@@ -282,8 +281,7 @@ impl<'a> Ck<'a> {
             if let Some((why, need)) = self.java_may_null(v, st) {
                 let end = st.up(0).map_or(n.end_byte(), |u| u.end_byte());
                 if let Some(l) = self.first_deref(n.end_byte(), end, name) {
-                    self.spot(IssueKind::NullDeref, 2, l, format!("{name} 이 널인지 확인하지 않고 씀. {why}"));
-                    self.out.spots.last_mut().unwrap().need = need;
+                    self.spot_if(IssueKind::NullDeref, 2, l, format!("{name} 이 널인지 확인하지 않고 씀. {why}"), need);
                 }
             }
         }
@@ -343,8 +341,7 @@ impl<'a> Ck<'a> {
             _ => false,
         });
         if let Some((why, need)) = self.java_may_null(o, st).filter(|_| !asked) {
-            self.spot(IssueKind::NullDeref, 2, l, format!("{why}: {}", short(call)));
-            self.out.spots.last_mut().unwrap().need = need;
+            self.spot_if(IssueKind::NullDeref, 2, l, format!("{why}: {}", short(call)), need);
         }
     }
 

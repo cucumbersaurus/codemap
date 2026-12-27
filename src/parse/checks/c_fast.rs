@@ -395,7 +395,7 @@ impl<'a> Ck<'a> {
         }
         for (name, v) in f.vars.iter().filter(|(_, v)| v.param && !v.ptr && !v.refr) {
             let t = tail(v.ty);
-            let std = v.ty.trim_start_matches("const ").starts_with("std::") || self.src.contains("using namespace std");
+            let std = v.ty.trim_start_matches("const ").starts_with("std::") || self.file_says("using namespace std");
             if !std || !HEAVY.contains(&t) || t == "function" {
                 continue;
             }
@@ -436,7 +436,7 @@ impl<'a> Ck<'a> {
         if !text.contains("_mm") && !text.contains("reinterpret_cast<") {
             return;
         }
-        let aligned = ["alignas", "aligned_alloc", "_mm_malloc", "posix_memalign", "assume_aligned", "aligned(", "aligned_vector", "is_aligned", "align("].iter().any(|k| self.src.contains(k));
+        let aligned = ["alignas", "aligned_alloc", "_mm_malloc", "posix_memalign", "assume_aligned", "aligned(", "aligned_vector", "is_aligned", "align("].iter().any(|k| self.file_says(k));
         visit(f.body, &mut |n| {
             if n.kind() != "call_expression" {
                 return true;
@@ -521,7 +521,7 @@ impl<'a> Ck<'a> {
         for (l, a) in spots {
             // 칸마다 캐시 줄 하나를 채우게 만든 타입은 괜찮다.
             let ty = f.vars.get(a.as_str()).and_then(elem).unwrap_or("");
-            let padded = !ty.is_empty() && self.src.contains(&format!("alignas(64) {ty}")) || ty.to_lowercase().contains("pad") || ty.to_lowercase().contains("align");
+            let padded = !ty.is_empty() && self.file_has(&format!("alignas(64) {ty}")) || ty.to_lowercase().contains("pad") || ty.to_lowercase().contains("align");
             if !padded {
                 self.spot(IssueKind::FalseSharing, 2, l, format!("스레드마다 {a} 의 이웃한 칸을 계속 씀. 칸은 달라도 캐시 줄은 하나"));
             }
@@ -604,7 +604,7 @@ impl<'a> Ck<'a> {
     }
 
     fn gpu_host(&mut self, f: &CFn<'a>) {
-        if !self.src.contains("cuda") {
+        if !self.file_says("cuda") {
             return;
         }
         let evs = &f.flow.evs;
@@ -673,7 +673,7 @@ impl<'a> Ck<'a> {
             }
             n.kind() != "compound_statement"
         });
-        let packed = self.src.contains("#pragma pack");
+        let packed = self.file_says("#pragma pack");
         for (n, name) in types {
             self.c_layout(n, name, packed, &enums);
         }
@@ -743,7 +743,7 @@ impl<'a> Ck<'a> {
             }
         }
         // 이 파일에서 더하기처럼 읽고 고치는 것이 있어야 다툼이 된다.
-        let busy = atomics.iter().any(|a| self.src.contains(&format!("{}.fetch_", a.0)) || self.src.contains(&format!("{}++", a.0)) || self.src.contains(&format!("{} +=", a.0)) || self.src.contains(&format!("++{}", a.0)));
+        let busy = atomics.iter().any(|a| self.file_has(&format!("{}.fetch_", a.0)) || self.file_has(&format!("{}++", a.0)) || self.file_has(&format!("{} +=", a.0)) || self.file_has(&format!("++{}", a.0)));
         if atomics.len() >= 2 && busy && !head.contains("alignas") {
             let names: Vec<&str> = atomics.iter().map(|a| a.0).collect();
             self.spot(IssueKind::FalseSharing, 1, atomics[1].1, format!("{name} 안에 atomic {} 이 붙어 있어, 하나를 고치면 다른 것을 읽는 코어도 줄을 다시 받음", names.join(", ")));
@@ -769,7 +769,7 @@ impl<'a> Ck<'a> {
                 // 여럿을 늘어놓을 때만 캐시에 드는 개수가 달라진다.
                 let many = [format!("vector<{name}>"), format!("vector<struct {name}>"), format!("* sizeof({name})"), format!("sizeof({name}) *"), format!("* sizeof(struct {name})")]
                     .iter()
-                    .any(|k| self.src.contains(k.as_str()))
+                    .any(|k| self.file_has(k.as_str()))
                     || self.src.match_indices(&format!("{name} ")).any(|(i, m)| {
                         let r = &self.src[i + m.len()..];
                         let w = r.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(0);

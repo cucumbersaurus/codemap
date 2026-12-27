@@ -89,7 +89,7 @@ impl<'a> Ck<'a> {
         if jit {
             return;
         }
-        let torch = self.src.contains("import torch") || self.src.contains("from torch");
+        let torch = self.file_says("import torch") || self.file_says("from torch");
         self.py_loops(f, f.body, 0, torch);
         if torch {
             self.py_torch(f);
@@ -394,7 +394,7 @@ impl<'a> Ck<'a> {
                         }
                     }
                     if tail(full) == "DataLoader" && !t.contains("num_workers") && !t.contains("**") {
-                        let gpu = self.src.contains("cuda");
+                        let gpu = self.file_says("cuda");
                         self.spot(IssueKind::GpuHabit, if gpu { 2 } else { 1 }, l, "DataLoader 에 num_workers 가 없어 학습이 데이터를 읽는 동안 멈춤");
                     }
                     if full == "torch.cuda.empty_cache" && d > 0 {
